@@ -23,11 +23,9 @@ class IPWatchdog:
                 if current_ip != "Unknown" and current_ip != self.last_ip:
                     self.last_ip = current_ip
                     
-                    # Notify application about the IP change (this also updates current_ip_var safely)
                     if self.app.running:
                         self.app.ip_changed(current_ip)
             except Exception as e:
                 print(f"IPWatchdog error: {e}")
 
-            # Check every 30 seconds to avoid API rate-limiting
             time.sleep(30)
