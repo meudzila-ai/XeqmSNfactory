@@ -17,10 +17,9 @@ A simple app that sets up, runs, and watches over your XeqM service nodes for yo
 * **Run Nodes Anywhere:** Start and manage nodes on this computer, on Ubuntu servers over SSH, or both at the same time.
 * **Auto-Watchdog:** Automatically restarts a node if it crashes, on both your PC and remote servers.
 * **Live Status:** Shows sync progress, blockchain height, and connected peers (green = running, red = stopped/error, grey = not set up).
-* **Built-in Wallet & Staking:** Opens the wallet right on the machine where the node lives (even over SSH) and creates ready-to-copy registration commands.
-* **EXIOMnet Support:** Connects nodes behind home routers using relay services (requires forwarding **UDP 1190** and **UDP 1192** on your router).
-* **EXIOM Oracle Sidecar:** Optional Docker sidecar for one selected service node, with explicit INIT, ENROLL, START, STATUS, STOP and REMOVE actions.
-
+* **Built-in Wallet & Staking:** Opens the wallet-cli right on the machine where the node lives (even over SSH) and creates ready-to-copy registration commands.
+* **EXIOMnet Support:** Connects nodes behind home routers using relay services (requires forwarding **UDP 1190** and **UDP 1192** on your router; Linux only, or from Windows via SSH to a Linux server).
+* **EXIOM Oracle Sidecar:** Optional Docker sidecar for one selected service node, with explicit INIT, ENROLL, START, STATUS, STOP and REMOVE actions (Linux only, or from Windows via SSH to a Linux server).
 ---
 
 ## Before You Start
