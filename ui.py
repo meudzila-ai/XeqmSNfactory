@@ -616,6 +616,41 @@ class App:
         self.btn_exiomnet_off.pack(side="left", fill="x", expand=True, padx=(4, 0))
         ToolTip(self.btn_exiomnet_off, "Disables and stops the relay units only. The service nodes keep running and keep earning.")
 
+        # --- EXIOM Oracle sidecar: explicit, one-node lifecycle ---
+        tk.Label(ops_inner, text="EXIOM Oracle sidecar (choose one node):",
+                 bg=CARD_BG, fg=MUTED, font=FONT_SMALL, anchor="w").pack(
+            fill="x", pady=(3, 2))
+        oracle_key_row = tk.Frame(ops_inner, bg=CARD_BG)
+        oracle_key_row.pack(fill="x", pady=(0, 5))
+        self.btn_oracle_init = make_button(
+            oracle_key_row, "ORACLE INIT", command=self.oracle_init, font=FONT_SMALL)
+        self.btn_oracle_init.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ToolTip(self.btn_oracle_init,
+                "Creates the config, passphrase and committee key once. Windows uses Docker Desktop Linux containers; Linux uses local Docker or SSH.")
+        self.btn_oracle_enroll = make_button(
+            oracle_key_row, "ORACLE ENROLL", command=self.oracle_enroll, font=FONT_SMALL)
+        self.btn_oracle_enroll.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        ToolTip(self.btn_oracle_enroll,
+                "Run once against a registered, staked, active and synced node. Committee admission is separate on-chain.")
+
+        oracle_run_row = tk.Frame(ops_inner, bg=CARD_BG)
+        oracle_run_row.pack(fill="x", pady=(0, 7))
+        self.btn_oracle_start = make_button(
+            oracle_run_row, "START", command=self.oracle_start, font=FONT_SMALL)
+        self.btn_oracle_start.pack(side="left", fill="x", expand=True, padx=(0, 3))
+        self.btn_oracle_status = make_button(
+            oracle_run_row, "STATUS", command=self.oracle_status, font=FONT_SMALL)
+        self.btn_oracle_status.pack(side="left", fill="x", expand=True, padx=(3, 0))
+        self.btn_oracle_stop = make_button(
+            oracle_run_row, "STOP", command=self.oracle_stop, font=FONT_SMALL, kind="danger")
+        self.btn_oracle_stop.pack(side="left", fill="x", expand=True, padx=(3, 0))
+        ToolTip(self.btn_oracle_stop, "Stops only the oracle sidecar; the service node keeps running.")
+        self.btn_oracle_remove = make_button(
+            oracle_run_row, "REMOVE", command=self.oracle_remove, font=FONT_SMALL, kind="danger")
+        self.btn_oracle_remove.pack(side="left", fill="x", expand=True, padx=(3, 0))
+        ToolTip(self.btn_oracle_remove,
+                "Stops and detaches the sidecar from compose. Key and passphrase files stay on disk.")
+
         self.btn_clear_logs = make_button(ops_inner, "CLEAR CONSOLE LOGS",
                                           command=self.clear_console_logs)
         self.btn_clear_logs.pack(fill="x", pady=(0, 7))
@@ -1750,11 +1785,19 @@ class App:
                             "a minute. Untick it to keep them stopped.")
         self.logger.log("⏳ " + action.upper() + " " + ", ".join(names)
                         + " on " + entry.name + " ...")
-        self.ctrl.run_async(self._run_node_action, None, entry, action, names)
+        local_base = None
+        if getattr(entry, "kind", "local") == "local":
+            local_base = self.folder_path.get().strip() or self.working_folder()
+        self.ctrl.run_async(self._run_node_action, None, entry, action, names, local_base)
         return True
 
-    def _run_node_action(self, entry, action, names):
+    def _run_node_action(self, entry, action, names, local_base=None):
         """Worker thread: one docker call on that computer, then the answer."""
+        if action in ("stop", "delete"):
+            if not self.ctrl.stop_oracle_for_nodes(entry, names, local_base=local_base):
+                self.logger.log("❌ " + action.upper() +
+                                " cancelled because the attached oracle could not be stopped.")
+                return
         argv, past = self.NODE_ACTIONS[action]
         try:
             result = entry.docker(list(argv) + list(names),
@@ -2285,6 +2328,89 @@ class App:
             return
         self.ctrl.run_async(self.ctrl.exiomnet_leave_groups, None, groups)
 
+    def _oracle_selection(self):
+        """Choose exactly one assigned node for the one-seat oracle workflow."""
+        wanted = self.assignments()
+        if not wanted:
+            self.logger.log("❌ EXIOM Oracle: tick at least one node first.")
+            return None
+        if len(wanted) == 1:
+            return wanted[0]
+        labels = []
+        for transport, _index, name in wanted:
+            where = ("this computer" if getattr(transport, "kind", "local") == "local"
+                     else transport.describe())
+            labels.append(name + "  on  " + where)
+        choice = _pick_one(
+            self.root, "EXIOM Oracle node",
+            "Choose the one node that will use the oracle sidecar:", labels)
+        if choice is None:
+            self.logger.log("EXIOM Oracle: cancelled, no node picked.")
+            return None
+        if not 0 <= int(choice) < len(wanted):
+            return None
+        return wanted[int(choice)]
+
+    def _oracle_action(self, action):
+        selected = self._oracle_selection()
+        if selected is None:
+            return
+        transport, _index, name = selected
+        where = ("this computer" if getattr(transport, "kind", "local") == "local"
+                 else transport.describe())
+        if action == "init" and not messagebox.askyesno(
+                "EXIOM Oracle INIT",
+                "Prepare the sidecar for " + name + " on " + where + ".\n\n"
+                "A new committee key is created only if no key exists. "
+                "Never run INIT again for an already enrolled seat. Continue?"):
+            self.logger.log("EXIOM Oracle INIT: cancelled, nothing was changed.")
+            return
+        if action == "enroll" and not messagebox.askyesno(
+                "EXIOM Oracle ENROLL",
+                "Enroll the oracle for " + name + " on " + where + "?\n\n"
+                "The node must be registered, staked, active and synced. "
+                "This registers the oracle address with the platform; committee admission is separate. "
+                "Founder rules: one seat per operator, self-hosted/own VPS, diverse infrastructure; "
+                "managed node-as-a-service is not eligible. Continue?"):
+            self.logger.log("EXIOM Oracle ENROLL: cancelled, nothing was changed.")
+            return
+        if action == "stop" and not messagebox.askyesno(
+                "EXIOM Oracle STOP",
+                "Stop only the EXIOM Oracle sidecar for " + name + "?\n\n"
+                "The service node will keep running. Continue?"):
+            self.logger.log("EXIOM Oracle STOP: cancelled, the sidecar stays running.")
+            return
+        if action == "remove" and not messagebox.askyesno(
+                "EXIOM Oracle REMOVE",
+                "Stop and detach the EXIOM Oracle sidecar for " + name + "?\n\n"
+                "The service node and the key/passphrase files stay on disk. "
+                "This does not undo platform enrollment or on-chain committee membership. Continue?"):
+            self.logger.log("EXIOM Oracle REMOVE: cancelled, nothing was changed.")
+            return
+        local_base = None
+        if getattr(transport, "kind", "local") == "local":
+            local_base = self.folder_path.get().strip() or self.working_folder()
+        self.ctrl.run_async(
+            self.ctrl.oracle_action, None, transport, name, action, local_base)
+
+    def oracle_init(self):
+        self._oracle_action("init")
+
+    def oracle_enroll(self):
+        self._oracle_action("enroll")
+
+    def oracle_start(self):
+        self._oracle_action("start")
+
+    def oracle_status(self):
+        self._oracle_action("status")
+
+    def oracle_stop(self):
+        self._oracle_action("stop")
+
+    def oracle_remove(self):
+        self._oracle_action("remove")
+
     def hard_restart_docker(self):
         if messagebox.askyesno("Docker", "Emergency restart Docker?"):
             self.logger.log("🔄 Restarting Docker...")
@@ -2566,9 +2692,9 @@ class App:
         return out
 
     def _quiet_running(self, entry):
-        """What one computer reports as running, with no exception escaping."""
+        """What one computer reports as running, without log spam or exceptions."""
         try:
-            return set(DockerManager.list_running_containers(entry))
+            return set(DockerManager.list_running_containers(entry, quiet=True))
         except Exception:
             return set()
 
@@ -2602,6 +2728,7 @@ class App:
                 self.snapshot_event.clear()
                 self.ui_queue.put((self._snapshot_ui_state, ()))
                 if not self.snapshot_event.wait(timeout=2.0):
+                    time.sleep(5)          # do not spin when the UI queue is busy
                     continue
 
                 snapshot = dict(self.ui_snapshot_data)
@@ -2617,6 +2744,9 @@ class App:
                     targets_by_identity[str(entry.identity).strip().lower()] = entry
                 local_entry = targets_by_identity.get(
                     str(target_store.LOCAL_NAME).strip().lower())
+                local_docker_missing = (
+                    local_entry is not None and shutil.which("docker") is None
+                )
                 slot_of_target = {entry.identity: index
                                   for index, entry in enumerate(targets_in_order)}
 
@@ -2653,6 +2783,9 @@ class App:
                         transport = entry_for(identity)
                         if transport is None:
                             continue
+                        if (getattr(transport, "kind", "local") == "local"
+                                and local_docker_missing):
+                            continue        # installing Docker is not a node restart
                         if name not in running_by_target.get(transport.identity, ()):
                             dead.append((transport, name))
 
@@ -2710,7 +2843,11 @@ class App:
 
                     if name not in running_by_target.get(target.identity, ()):
                         all_nodes_synced = False
-                        status_str = "Container is not running."
+                        if (getattr(target, "kind", "local") == "local"
+                                and local_docker_missing):
+                            status_str = "Docker is not installed on this computer."
+                        else:
+                            status_str = "Container is not running."
                         if self.last_status_cache.get(label) != status_str:
                             self.last_status_cache[label] = status_str
                             self.logger.log(f"⚠️ [DIAGNOSTICS] {label}: {status_str}")

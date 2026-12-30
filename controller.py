@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from docker_mgr import DockerManager
 from exiomnet import ExiomNet
+from oracle import ExiomOracle
 
 class Controller:
     def __init__(self, app, logger_widget=None):
@@ -60,6 +61,44 @@ class Controller:
                     "computer's internet connection and run DEPLOY once more.")
         return ""
 
+    def stop_oracle_for_nodes(self, transport, names, local_base=None):
+        """Stop an attached oracle before stopping/deleting its node."""
+        remote = getattr(transport, "kind", "local") != "local"
+        base = transport.work_dir() if remote else transport.work_dir(local_base)
+        if not base:
+            return True
+        attached = DockerManager.attached_oracle_node(base, transport=transport)
+        if attached not in names:
+            return True
+        if not DockerManager.compose_has_service(
+                base, DockerManager.ORACLE_SERVICE, transport=transport):
+            return True
+        result = transport.docker(
+            ["compose", "stop", DockerManager.ORACLE_SERVICE],
+            cwd=base, timeout=120,
+        )
+        if getattr(result, "returncode", 1) != 0:
+            self.log("⚠️ Could not stop the attached EXIOM Oracle sidecar: "
+                     + self._stderr_text(result))
+            return False
+        self.log("ℹ️ Attached EXIOM Oracle sidecar stopped before the node action.")
+        return True
+
+    def _recreate_oracle(self, path, transport=None):
+        """Recreate an attached sidecar after its node may have been replaced."""
+        if not DockerManager.compose_has_service(
+                path, DockerManager.ORACLE_SERVICE, transport=transport):
+            return True
+        result = DockerManager.compose_up(
+            path, services=[DockerManager.ORACLE_SERVICE], force_recreate=True,
+            transport=transport,
+        )
+        if getattr(result, "returncode", 1) != 0:
+            self.log("⚠️ Nodes started, but the EXIOM Oracle sidecar could not be recreated: "
+                     + self._stderr_text(result))
+            return False
+        return True
+
     def deploy_nodes(self, path, selected_indices, public_ip, max_out_peers=16, max_in_peers=0,
                      known_running=None, seed_chain=False):
         """Generates compose file and deploys selected docker nodes with peer limits."""
@@ -84,6 +123,7 @@ class Controller:
             result = DockerManager.compose_up(path, services=services, remove_orphans=True)
             if result.returncode == 0:
                 self.log("Nodes started in background.")
+                self._recreate_oracle(path)
                 return True
             else:
                 stderr = self._stderr_text(result)
@@ -201,6 +241,7 @@ class Controller:
                                           transport=transport)
         if result.returncode == 0:
             self.log(f"Nodes started on {transport.describe()}.")
+            self._recreate_oracle(remote_base, transport=transport)
             return True
         self.log(f"Error starting nodes on {transport.describe()}: "
                  + self._stderr_text(result))
@@ -621,6 +662,12 @@ class Controller:
                              " this node is not a registered service node on the chain, so the"
                              " relay waits. It joins by itself once the node is active.")
         return True
+
+    def oracle_action(self, transport, node_name, action, local_base=None):
+        """Run one explicit oracle lifecycle operation on a local or SSH target."""
+        return ExiomOracle.run(
+            transport, node_name, action, local_base=local_base, log=self.log
+        )
 
     def run_async(self, func, callback=None, *args):
         """Universal thread wrapper to run functions in the background."""

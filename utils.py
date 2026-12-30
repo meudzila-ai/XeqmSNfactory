@@ -157,16 +157,22 @@ def _rounded_pixels(width, height, radius, fill, outside, edge=None, edge_px=1):
         for x in range(width):
             if r <= 0:
                 inside = 1.0
-                depth = 99.0
+                depth = max(x, y, width - 1 - x, height - 1 - y)
+                edge_dist = min(x, y, width - 1 - x, height - 1 - y)
+                is_edge = line_rgb is not None and edge_dist < edge_px
             else:
                 dx = max(abs(x + 0.5 - half_w) - (half_w - r), 0.0)
                 dy = max(abs(y + 0.5 - half_h) - (half_h - r), 0.0)
                 distance = (dx * dx + dy * dy) ** 0.5 - r
                 inside = max(0.0, min(1.0, 0.5 - distance))
                 depth = distance
+                is_edge = False
             colour = fill_rgb
-            if line_rgb is not None and depth > -max(2.0, edge_px + 0.6):
-                band = max(0.0, min(1.0, (depth + edge_px + 0.5)))
+            if r <= 0:
+                if is_edge:
+                    colour = line_rgb
+            elif line_rgb is not None and depth > -max(1.5, edge_px + 0.2):
+                band = max(0.0, min(1.0, (depth + edge_px + 0.3)))
                 colour = _blend(fill_rgb, line_rgb, band)
             if inside < 1.0:
                 colour = _blend(back_rgb, colour, inside)
@@ -213,10 +219,12 @@ def rounded(widget, parent_bg=None, radius=7, edge=None, edge_px=1,
     """Give a button or label its rounded skin and keep it right from then on."""
     try:
         edge = edge if edge is not None else widget.cget("highlightbackground")
-        widget.configure(compound="center", padx=0, pady=0, highlightthickness=0)
+        widget.configure(compound="center", padx=0, pady=0, highlightthickness=0,
+                         bd=0, relief="flat")
     except tk.TclError:
         return widget                      # Entry and friends carry no picture
-    if parent_bg is None:
+    explicit_parent_bg = parent_bg is not None
+    if not explicit_parent_bg:
         try:
             parent_bg = widget.master.cget("bg")
         except tk.TclError:
@@ -256,6 +264,12 @@ def rounded(widget, parent_bg=None, radius=7, edge=None, edge_px=1,
             fill = widget.cget("bg")
             width = int(widget.cget("width"))
             height = int(widget.cget("height"))
+            try:
+                actual_w = widget.winfo_width()
+                if actual_w > width and actual_w > 20:
+                    width = actual_w
+            except tk.TclError:
+                pass
             if state["fills"]:
                 try:
                     master = widget.master
@@ -267,11 +281,17 @@ def rounded(widget, parent_bg=None, radius=7, edge=None, edge_px=1,
                         width = max(width, offered)
                 except (tk.TclError, TypeError, ValueError):
                     pass
-            key = (width, height, fill, parent_bg, edge)
+            current_parent_bg = parent_bg
+            if not explicit_parent_bg:
+                try:
+                    current_parent_bg = widget.master.cget("bg")
+                except tk.TclError:
+                    pass
+            key = (width, height, radius, fill, current_parent_bg, edge)
             if key == state["key"] and str(widget.cget("image")):
                 return
             widget.configure(image=rounded_photo(width, height, radius, fill,
-                                                 parent_bg, edge, edge_px))
+                                                 current_parent_bg, edge, edge_px))
             state["key"] = key
             if _ROUND_DEBUG:
                 print("round %s -> %s" % (widget, key), flush=True)
@@ -443,7 +463,7 @@ def spin_field(parent, from_=0, to=512, increment=1, **kw):
 
 
 def button(parent, text, command=None, kind="ghost", font=None, **kw):
-    """Every button in this program, one shape."""
+    """Every button in this program: clean flat rectangle without PNG corner glitches."""
     shapes = {
         "ghost": (BTN_BG, TEXT_COLOR, BTN_EDGE, BTN_HOVER),
         "primary": (ACCENT_COLOR, ON_PRIMARY, ACCENT_COLOR, "#33dbff"),
@@ -458,40 +478,29 @@ def button(parent, text, command=None, kind="ghost", font=None, **kw):
                    highlightcolor=edge, padx=10, pady=5)
     if kind == "link":
         options.update(padx=8, pady=2, font=FONT_SMALL)
-        kw.setdefault("radius", 6)
     options.update(kw)
-    radius = options.pop("radius", 7)
-    pad_x = options.pop("padx", 10)
-    pad_y = options.pop("pady", 5)
-    chars = options.pop("width", 0)
-    if radius:
-        options.pop("width", None)
-        try:
-            face = tkfont.Font(font=options.get("font") or FONT_HEAD)
-            min_width = int(face.measure("0") * int(chars)) if chars else 0
-        except tk.TclError:
-            min_width = 0
-        options.update(padx=0, pady=0, highlightthickness=0)
+    # Force clean flat borders by ignoring custom PNG rounding
+    options.pop("radius", None)
+    bg = options.get("bg", bg)
+    hover = options.get("activebackground", hover)
+
     widget = tk.Button(parent, **options)
 
     def _on(event):
         try:
             if str(widget.cget("state")) == "normal":
-                widget.configure(bg=hover)
+                widget.configure(bg=hover, activebackground=hover)
         except tk.TclError:
             pass
 
     def _off(event):
         try:
-            widget.configure(bg=bg)
+            widget.configure(bg=bg, activebackground=hover)
         except tk.TclError:
             pass
 
     widget.bind("<Enter>", _on)
     widget.bind("<Leave>", _off)
-    if radius:
-        rounded(widget, radius=radius, edge=edge, pad_x=pad_x, pad_y=pad_y,
-                min_width=min_width)
     return widget
 
 

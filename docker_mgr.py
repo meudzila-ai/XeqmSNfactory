@@ -9,6 +9,9 @@ import psutil   # type: ignore
 
 class DockerManager:
     IMAGE = "ghcr.io/xeqmlabs/xeqm-node:latest"
+    ORACLE_SERVICE = "exiom-oracle"
+    ORACLE_IMAGE = "ghcr.io/xeqmlabs/exiom-oracle-sidecar:latest"
+    ORACLE_SECRET = "exiom_oracle_passphrase"
 
     STATE_FILE = ".deployed_nodes.json"
     NODE_RE = re.compile(r"^sn\d{2,}$")
@@ -406,19 +409,27 @@ class DockerManager:
         return given
 
     @staticmethod
-    def list_running_containers(transport=None):
-        """Returns a list of running container names."""
-        if transport is not None and getattr(transport, "kind", "local") != "local":
+    def list_running_containers(transport=None, quiet=False):
+        """Returns running container names; quiet is for background polling."""
+        local = transport is None or getattr(transport, "kind", "local") == "local"
+        # A missing local CLI is expected on a computer used only for SSH targets.
+        # Do not turn every status round into another subprocess exception.
+        if local and quiet and shutil.which("docker") is None:
+            return []
+
+        if transport is not None and not local:
             try:
                 res = transport.docker(["ps", "--format", "{{.Names}}"],
                                        timeout=transport.ps_timeout)
                 if res.returncode == 0:
                     return (res.stdout or "").splitlines()
-                print("⚠️ Docker PS warning/error on " + transport.describe() + ": "
-                      + (getattr(res, "stderr", "") or "docker ps failed"))
+                if not quiet:
+                    print("⚠️ Docker PS warning/error on " + transport.describe() + ": "
+                          + (getattr(res, "stderr", "") or "docker ps failed"))
                 return []
             except Exception as e:   # a dead tunnel must not kill the status loop
-                print(f"⚠️ Docker PS warning/error on {transport.describe()}: {e}")
+                if not quiet:
+                    print(f"⚠️ Docker PS warning/error on {transport.describe()}: {e}")
                 return []
 
         try:
@@ -431,7 +442,8 @@ class DockerManager:
             )
             return res.stdout.splitlines() if res.returncode == 0 else []
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
-            print(f"⚠️ Docker PS warning/error: {e}")
+            if not quiet:
+                print(f"⚠️ Docker PS warning/error: {e}")
             return []
     
     @staticmethod
@@ -479,6 +491,150 @@ class DockerManager:
         return True, ""
 
     @staticmethod
+    def compose_path(base_path, transport=None):
+        remote = transport is not None and getattr(transport, "kind", "local") != "local"
+        if remote:
+            return base_path.rstrip("/") + "/docker-compose.yml"
+        return os.path.join(base_path, "docker-compose.yml")
+
+    @staticmethod
+    def _load_compose(base_path, transport=None):
+        """Read the current compose file without discarding an existing oracle."""
+        remote = transport is not None and getattr(transport, "kind", "local") != "local"
+        path = DockerManager.compose_path(base_path, transport)
+        try:
+            if remote:
+                result = transport.shell("cat " + transport.remote_quote(path), timeout=30)
+                if getattr(result, "returncode", 1) != 0:
+                    return None
+                text = getattr(result, "stdout", "") or ""
+                if isinstance(text, bytes):
+                    text = text.decode("utf-8", "replace")
+            else:
+                with open(path, "r", encoding="utf-8") as handle:
+                    text = handle.read()
+            data = yaml.safe_load(text)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, yaml.YAMLError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _save_compose(base_path, compose, transport=None):
+        remote = transport is not None and getattr(transport, "kind", "local") != "local"
+        path = DockerManager.compose_path(base_path, transport)
+        text = yaml.dump(compose, sort_keys=False)
+        if remote:
+            transport.write_text(text, path)
+        else:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+
+    @staticmethod
+    def compose_has_service(base_path, service, transport=None):
+        compose = DockerManager._load_compose(base_path, transport)
+        if not compose or not isinstance(compose.get("services"), dict):
+            return False
+        return service in compose["services"]
+
+    @staticmethod
+    def _oracle_node(service):
+        if not isinstance(service, dict):
+            return None
+        network = str(service.get("network_mode", "") or "")
+        match = re.search(r"(?:service|container):(sn\d{2,})", network)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def attached_oracle_node(base_path, transport=None):
+        compose = DockerManager._load_compose(base_path, transport) or {}
+        services = compose.get("services", {})
+        service = (services.get(DockerManager.ORACLE_SERVICE)
+                   if isinstance(services, dict) else None)
+        return DockerManager._oracle_node(service)
+
+    @staticmethod
+    def _oracle_service(node_name):
+        return {
+            "image": DockerManager.ORACLE_IMAGE,
+            "network_mode": "service:" + node_name,
+            "depends_on": [node_name],
+            "volumes": ["./oracle/" + node_name + ":/etc/exiom-oracle"],
+            "environment": [
+                "EXIOM_ORACLE_PASSPHRASE_FILE=/run/secrets/exiom_oracle_passphrase"
+            ],
+            "secrets": [DockerManager.ORACLE_SECRET],
+            "restart": "unless-stopped",
+            "mem_limit": "256m",
+            "stop_grace_period": "30s",
+            "read_only": True,
+            "tmpfs": ["/tmp"],
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+        }
+
+    @staticmethod
+    def add_oracle_service(base_path, node_name, transport=None):
+        """Attach one oracle to an already deployed node, preserving other services."""
+        if not DockerManager.NODE_RE.match(str(node_name or "")):
+            print("❌ EXIOM Oracle: invalid node name.")
+            return False
+        compose = DockerManager._load_compose(base_path, transport)
+        if compose is None:
+            print("❌ EXIOM Oracle: docker-compose.yml is missing or invalid.")
+            return False
+        services = compose.get("services")
+        if not isinstance(services, dict) or node_name not in services:
+            print("❌ EXIOM Oracle: deploy " + node_name + " before adding the sidecar.")
+            return False
+        existing = services.get(DockerManager.ORACLE_SERVICE)
+        if existing:
+            attached = DockerManager._oracle_node(existing)
+            if attached and attached != node_name:
+                print("❌ EXIOM Oracle: this compose project already uses " + attached +
+                      ". Stop/remove that sidecar before choosing another node.")
+                return False
+        secrets = compose.get("secrets")
+        if not isinstance(secrets, dict):
+            secrets = {}
+        secrets[DockerManager.ORACLE_SECRET] = {
+            "file": "./oracle/secrets/" + node_name + "_passphrase"
+        }
+        services[DockerManager.ORACLE_SERVICE] = DockerManager._oracle_service(node_name)
+        compose["services"] = services
+        compose["secrets"] = secrets
+        try:
+            DockerManager._save_compose(base_path, compose, transport)
+            return True
+        except (OSError, ValueError, yaml.YAMLError, RuntimeError) as exc:
+            print("❌ EXIOM Oracle: could not update docker-compose.yml: " + str(exc))
+            return False
+
+    @staticmethod
+    def remove_oracle_service(base_path, transport=None):
+        """Detach the oracle from compose while retaining its key files on disk."""
+        compose = DockerManager._load_compose(base_path, transport)
+        if compose is None:
+            print("❌ EXIOM Oracle: docker-compose.yml is missing or invalid.")
+            return False
+        services = compose.get("services")
+        if not isinstance(services, dict) or DockerManager.ORACLE_SERVICE not in services:
+            return True
+        services.pop(DockerManager.ORACLE_SERVICE, None)
+        secrets = compose.get("secrets")
+        if isinstance(secrets, dict):
+            secrets.pop(DockerManager.ORACLE_SECRET, None)
+            if secrets:
+                compose["secrets"] = secrets
+            else:
+                compose.pop("secrets", None)
+        try:
+            DockerManager._save_compose(base_path, compose, transport)
+            return True
+        except (OSError, ValueError, yaml.YAMLError, RuntimeError) as exc:
+            print("❌ EXIOM Oracle: could not update docker-compose.yml: " + str(exc))
+            return False
+
+    @staticmethod
     def create_compose(base_path, selected_indices, public_ip, max_out_peers=16, max_in_peers=0,
                        include_indices=None, transport=None, machine_ram_gb=None, state_dir=None):
         """Generates a docker-compose.yml file with resource allocation and peer limits."""
@@ -488,7 +644,23 @@ class DockerManager:
             print("❌ ERROR: Public IP is unavailable.")
             return False
 
-        wanted = sorted(set(selected_indices) | {i for i in (include_indices or ()) if i >= 0})
+        wanted = set(selected_indices) | {i for i in (include_indices or ()) if i >= 0}
+        # A redeploy must not silently discard an oracle that is already attached
+        # to one of the nodes.  Keep its service and its node in the new file.
+        existing = DockerManager._load_compose(base_path, transport) or {}
+        existing_services = existing.get("services", {})
+        preserved_oracle = None
+        preserved_secrets = {}
+        if isinstance(existing_services, dict):
+            preserved_oracle = existing_services.get(DockerManager.ORACLE_SERVICE)
+            if preserved_oracle:
+                attached = DockerManager._oracle_node(preserved_oracle)
+                if attached and DockerManager.NODE_RE.match(attached):
+                    wanted.add(int(attached[2:]) - 1)
+            existing_secrets = existing.get("secrets", {})
+            if isinstance(existing_secrets, dict):
+                preserved_secrets = existing_secrets
+        wanted = sorted(wanted)
         remote = transport is not None and getattr(transport, "kind", "local") != "local"
 
         if machine_ram_gb:
@@ -569,7 +741,12 @@ class DockerManager:
             }
         
         try:
-            text = yaml.dump({"services": services}, sort_keys=False)
+            payload = {"services": services}
+            if preserved_oracle:
+                services[DockerManager.ORACLE_SERVICE] = preserved_oracle
+                if preserved_secrets:
+                    payload["secrets"] = preserved_secrets
+            text = yaml.dump(payload, sort_keys=False)
             if remote:
                 transport.write_text(text, base_path.rstrip("/") + "/docker-compose.yml")
             else:
@@ -593,6 +770,13 @@ class DockerManager:
         if remove_orphans:
             args.append("--remove-orphans")
         if services:
+            services = list(services)
+            # If an oracle was attached earlier, include it in normal deploy and
+            # update operations too.  Its depends_on starts the node first.
+            if (DockerManager.compose_has_service(
+                    path, DockerManager.ORACLE_SERVICE, transport=transport)
+                    and DockerManager.ORACLE_SERVICE not in services):
+                services.append(DockerManager.ORACLE_SERVICE)
             args.extend(services)
 
         if transport is not None and getattr(transport, "kind", "local") != "local":

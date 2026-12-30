@@ -48,12 +48,15 @@ def _build_terminal_command(title, argv):
         except OSError:
             return [str(part) for part in argv]
 
+    # Some Linux -e terminals treat one joined string as an executable name.
+    # Run those through /bin/sh -c with a safely quoted command instead.
+    command = shlex.join(argv)
     candidates = [
         ("gnome-terminal", ["gnome-terminal", "--", *argv]),
-        ("konsole", ["konsole", "-e", shlex.join(argv)]),
-        ("xfce4-terminal", ["xfce4-terminal", "--command", shlex.join(argv)]),
-        ("xterm", ["xterm", "-e", shlex.join(argv)]),
-        ("x-terminal-emulator", ["x-terminal-emulator", "-e", shlex.join(argv)]),
+        ("konsole", ["konsole", "-e", "/bin/sh", "-c", command]),
+        ("xfce4-terminal", ["xfce4-terminal", "--command", command]),
+        ("xterm", ["xterm", "-e", "/bin/sh", "-c", command]),
+        ("x-terminal-emulator", ["x-terminal-emulator", "-e", "/bin/sh", "-c", command]),
     ]
     for name, cmd in candidates:
         path = shutil.which(name)
@@ -395,7 +398,12 @@ def wallet_modal(target_node="sn01", transport=None, log=None):
 
         exec_argv = transport.host_command(
             ["docker", "exec", "-it", target_node, *wallet_args], tty=True)
-        full_cmd = _build_terminal_command(target_node + " Wallet CLI", exec_argv)
+        if os.name == "nt":
+            # Use a new console directly.  This keeps SSH/Docker as an argv list
+            # instead of reparsing the command through a generated batch file.
+            full_cmd = exec_argv
+        else:
+            full_cmd = _build_terminal_command(target_node + " Wallet CLI", exec_argv)
         if full_cmd is None:
             w.config(cursor="")
             launch_btn.config(state="normal")

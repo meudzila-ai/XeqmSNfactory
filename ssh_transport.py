@@ -301,7 +301,13 @@ class SSHTransport:
         return shlex.quote(text)
 
     def _ssh_base(self):
-        cmd = ["ssh", "-o", "BatchMode=yes",
+        ssh = shutil.which("ssh")
+        if not ssh and os.name == "nt":
+            candidate = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                     "System32", "OpenSSH", "ssh.exe")
+            if os.path.exists(candidate):
+                ssh = candidate
+        cmd = [ssh or "ssh", "-o", "BatchMode=yes",
                "-o", "ConnectTimeout=" + str(SSH_CONNECT_TIMEOUT),
                "-o", "StrictHostKeyChecking=accept-new",
                "-o", "ServerAliveInterval=30",
